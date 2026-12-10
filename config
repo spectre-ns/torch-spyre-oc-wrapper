@@ -1,0 +1,23 @@
+# Settings for .oc/oc_wrapper. Sourced by bash; environment variables of the
+# same name override these values.
+OC_POD="${OC_POD:-dahubley-spyre-dev-pf}"
+OC_NAMESPACE="${OC_NAMESPACE:-openteams}"
+OC_CONTAINER="${OC_CONTAINER:-app}"
+
+# The cluster API is only reachable through a SOCKS tunnel on the jumphost.
+OC_SOCKS_PORT="${OC_SOCKS_PORT:-1080}"
+OC_JUMPHOST="${OC_JUMPHOST:-jumphost}"
+
+# Where the local working tree is mirrored on the pod (persistent PVC). Kept
+# apart from the hand-managed checkout at /home/dahubley/torch-spyre.
+OC_REMOTE_DIR="${OC_REMOTE_DIR:-/home/dahubley/torch-spyre-oc}"
+OC_REMOTE_REPO="${OC_REMOTE_REPO:-/home/dahubley/torch-spyre}"
+OC_REMOTE_HOME="${OC_REMOTE_HOME:-/home/dahubley}"
+OC_PYTHON="${OC_PYTHON:-/home/senuser/.venv/bin/python}"
+OC_TOOLS_DIR="${OC_TOOLS_DIR:-/home/dahubley/.oc-tools}"
+
+# Local port for debugpy attach (forwarded to the same port on the pod).
+OC_DEBUG_PORT="${OC_DEBUG_PORT:-5678}"
+
+# Local environment variables matching this regex are passed to the pod.
+OC_ENV_PASS='^(TORCH_SPYRE_[A-Z_]+|TORCH_LOGS|TORCH_COMPILE_DEBUG|TORCH_COMPILE_DEBUG_DIR|TORCHINDUCTOR_[A-Z_]+|SENCORES|LX_PLANNING|HBM_POOL_PLANNING|LAYOUT_SOLVER|SPYRE_[A-Z_]+|EAGER_MODE|PYTEST_ADDOPTS|DT_[A-Z_]+|FLEX_[A-Z_]+)$'

@@ -1,0 +1,394 @@
+#!/usr/bin/env bash
+# oc_wrapper: work on this checkout locally, run it on the Spyre dev pod.
+#
+# The local working tree is the source of truth. Each run rsyncs it (minus
+# .git and git-ignored files) into a mirror directory on the pod, rebuilds the
+# mirror's own torch_spyre/_C.so when its C++ sources changed (incremental, the
+# build step of torch-spyre-build's build-torch-spyre.sh), and runs the command
+# in the mirror with the mirror first on PYTHONPATH, so it is imported ahead of
+# the pod's editable install. The pod's own checkout is never modified.
+#
+# Run `oc_wrapper help` for the commands.
+set -euo pipefail
+
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+OC_DIR="$(dirname "$SELF")"
+REPO_ROOT="$(dirname "$OC_DIR")"
+# shellcheck source=/dev/null
+source "$OC_DIR/config"
+
+export HTTPS_PROXY="socks5://127.0.0.1:${OC_SOCKS_PORT}"
+export https_proxy="$HTTPS_PROXY"
+OC=(oc -n "$OC_NAMESPACE")
+
+log() { printf 'oc_wrapper: %s\n' "$*" >&2; }
+die() { log "error: $*"; exit 2; }
+
+ensure_proxy() {
+  if (exec 3<>"/dev/tcp/127.0.0.1/${OC_SOCKS_PORT}") 2>/dev/null; then
+    return 0
+  fi
+  log "SOCKS tunnel on :${OC_SOCKS_PORT} is down; starting it via ${OC_JUMPHOST}"
+  ssh -D "$OC_SOCKS_PORT" -N -f -o BatchMode=yes -o ExitOnForwardFailure=yes \
+    -o ServerAliveInterval=30 "$OC_JUMPHOST" ||
+    die "could not start the tunnel; run: ssh -D ${OC_SOCKS_PORT} -N -f ${OC_JUMPHOST}"
+}
+
+# oc exec into the pod; extra args are the remote argv.
+pod_exec() { "${OC[@]}" exec -i "$OC_POD" -c "$OC_CONTAINER" -- "$@"; }
+
+# Run a bash script on the pod (login shell, so the Spyre env is loaded).
+pod_bash() { pod_exec bash -lc "$1"; }
+
+RSYNC_FILTERS=(
+  --exclude=/.git
+  --exclude=/.oc/
+  --exclude=/.claude/worktrees/
+  --exclude=/.vscode/
+  --exclude=__pycache__/
+  --exclude='*.pyc'
+  --filter='P /.oc-*'
+  --filter=':- .gitignore'
+)
+
+cmd_sync() {
+  ensure_proxy
+  log "sync ${REPO_ROOT} -> ${OC_POD}:${OC_REMOTE_DIR}"
+  pod_exec mkdir -p "$OC_REMOTE_DIR"
+  rsync -rlptz --delete --omit-dir-times "${RSYNC_FILTERS[@]}" \
+    --blocking-io -e "$SELF __rsh" \
+    "$REPO_ROOT/" "pod:${OC_REMOTE_DIR}/"
+}
+
+# Shell code run on the pod, in the run's process group, before the command:
+# rebuild the mirror's _C.so when it is missing, still the old link to the pod
+# checkout's build, older than a C++ source or setup.py, or built with another
+# TORCH_SPYRE_DEBUG. It is build-torch-spyre.sh's build step (setup.py with
+# ccache, ninja keeps it incremental) without its `uv sync --reinstall-package`,
+# which would repoint the shared venv: the mirror is first on PYTHONPATH
+# anyway. The login shell provides RUNTIME_INSTALL_DIR and friends
+# (/etc/profile.d/ibm-aiu-setup.sh); without them the Spyre include paths are
+# left out. OC_FORCE_BUILD=1 rebuilds regardless.
+remote_build_snippet() {
+  cat <<EOF
+so=torch_spyre/_C.so; flags="debug=\${TORCH_SPYRE_DEBUG:-0}"; need=""
+mkdir -p build; exec 8>build/.oc-build.lock; flock 8
+if [[ -L \$so || ! -f \$so ]]; then need="the mirror has no _C.so of its own"
+elif [[ "\$(cat build/.oc-build-flags 2>/dev/null)" != "\$flags" ]]; then need="build flags now \$flags"
+elif [[ "\${OC_FORCE_BUILD:-0}" == 1 ]]; then need="forced"
+else
+  ch=\$(find torch_spyre/csrc setup.py -newer \$so -type f \\( -name '*.cpp' -o -name '*.h' -o -name '*.hpp' -o -name setup.py \\) -print -quit)
+  [[ -z "\$ch" ]] || need="\$ch changed"
+fi
+if [[ -n "\$need" ]]; then
+  echo "oc_wrapper: building C++ in the mirror (\$need); log: build/oc-build.log" >&2
+  [[ -L \$so ]] && rm -f \$so
+  ext=torch_spyre/csrc/external
+  [[ -e \$ext/nlohmann/include/nlohmann/json.hpp ]] || cp -r $(printf %q "$OC_REMOTE_REPO")/\$ext torch_spyre/csrc/ 2>/dev/null || true
+  t0=\$SECONDS
+  set +e
+  SETUPTOOLS_SCM_PRETEND_VERSION=0.0.0 CXX=/usr/lib64/ccache/c++ $(printf %q "$OC_PYTHON") setup.py build_ext --inplace 2>&1 |
+    tee build/oc-build.log |
+    awk '/^\\[[0-9]+\\/[0-9]+\\]/ { f = "link"; if (match(\$0, / -c [^ ]+\\.cpp/)) { f = substr(\$0, RSTART + 4, RLENGTH - 4); sub(/.*\\//, "", f) }; print "  " \$1 " " f; fflush() }
+         / error: |^error:/ { print; fflush() }' >&2
+  rc=\${PIPESTATUS[0]}
+  set -e
+  if ((rc)); then
+    echo "oc_wrapper: error: C++ build failed (exit \$rc); end of build/oc-build.log:" >&2
+    tail -n 40 build/oc-build.log >&2
+    exit 2
+  fi
+  echo "\$flags" > build/.oc-build-flags
+  ninja -f build/torch_spyre._C/build.ninja -t compdb > compile_commands.json 2>/dev/null || true
+  echo "oc_wrapper: C++ build done in \$((SECONDS - t0))s" >&2
+fi
+exec 8>&-
+EOF
+}
+
+# Build the remote script that runs "$@" in the mirror, in its own process
+# group, recording the group id so an interrupted run can be killed.
+remote_run_script() {
+  local run_id="$1"; shift
+  local s="set -eo pipefail; cd $(printf %q "$OC_REMOTE_DIR")"
+  s+="; export PYTHONPATH=$(printf %q "$OC_REMOTE_DIR")\${PYTHONPATH:+:\$PYTHONPATH}"
+  [[ -n "$EXTRA_PYTHONPATH" ]] && s+="; export PYTHONPATH=$(printf %q "$EXTRA_PYTHONPATH"):\$PYTHONPATH"
+  s+="; export PYTHONFAULTHANDLER=1 PYTHONUNBUFFERED=1"
+  local name
+  while IFS= read -r name; do
+    [[ "$name" =~ $OC_ENV_PASS ]] || continue
+    s+="; export ${name}=$(printf %q "${!name}")"
+  done < <(compgen -e)
+  for kv in "${RUN_ENV[@]}"; do s+="; export $(printf %q "$kv")"; done
+  # The build runs inside the run's process group, so Ctrl-C and `kill` stop it too.
+  if ((BUILD)); then
+    s+="; export OC_PRERUN=$(printf %q "$(remote_build_snippet)")"
+  else
+    s+="; export OC_PRERUN=:"
+  fi
+  # setsid -w: own process group (so cleanup can kill it), still in the foreground.
+  s+="; exec setsid -w bash -c 'echo \$\$ > /tmp/oc-run.$run_id.pgid; eval \"\$OC_PRERUN\"; unset OC_PRERUN; exec \"\$@\"' _"
+  local a
+  for a in "$@"; do s+=" $(printf %q "$a")"; done
+  printf '%s' "$s"
+}
+
+RUN_ID=""
+PF_PID=""
+BUILD=1
+EXTRA_PYTHONPATH=""
+# Remote shell function that stops process groups gently: SIGINT first (pytest
+# and Python stop cleanly), TERM after 5 s, KILL after 3 s more. Plain TERM
+# makes the Spyre runtime (libsenlib) print a "Signal Received" backtrace and
+# exit 255, so it is only the fallback.
+STOP_GROUPS='stop_groups() { local g alive i sig; for sig in INT:10 TERM:6 KILL:2; do
+  alive=(); for g in "$@"; do kill -0 -- -$g 2>/dev/null && alive+=($g); done
+  ((${#alive[@]})) || return 0; set -- "${alive[@]}"
+  for g; do kill -${sig%%:*} -- -$g 2>/dev/null; [[ ${sig%%:*} == INT ]] || echo "group $g: sent ${sig%%:*}"; done
+  for ((i = 0; i < ${sig#*:}; i++)); do alive=0; for g; do kill -0 -- -$g 2>/dev/null && alive=1; done
+    ((alive)) || return 0; sleep 0.5; done; done; }'
+
+cleanup() {
+  local rc=$?
+  trap - EXIT INT TERM
+  if [[ -n "$PF_PID" ]]; then kill "$PF_PID" 2>/dev/null || true; fi
+  if [[ -n "$RUN_ID" ]]; then
+    # Kill the remote process group if it is still alive (e.g. on Ctrl-C).
+    pod_bash "$STOP_GROUPS; f=/tmp/oc-run.$RUN_ID.pgid; [[ -f \$f ]] || exit 0; \
+      stop_groups \$(cat \$f); rm -f \$f" >/dev/null 2>&1 || true
+  fi
+  exit "$rc"
+}
+
+debugpy_path() {
+  pod_bash "ls -d $(printf %q "$OC_REMOTE_HOME")/.vscode-server/extensions/ms-python.debugpy-*/bundled/libs 2>/dev/null | sort -V | tail -1"
+}
+
+# run [--no-sync] [--gdb] [--debugpy] [--env K=V]... [--] CMD...
+RUN_ENV=()
+cmd_run() {
+  local sync=1 mode=""
+  while (($#)); do
+    case "$1" in
+      --no-sync) sync=0 ;;
+      --no-build) BUILD=0 ;;
+      --rebuild) RUN_ENV+=(OC_FORCE_BUILD=1) ;;
+      --gdb) mode=gdb ;;
+      --debugpy) mode=debugpy ;;
+      --env) RUN_ENV+=("$2"); shift ;;
+      --) shift; break ;;
+      -*) die "unknown run option $1" ;;
+      *) break ;;
+    esac
+    shift
+  done
+  (($#)) || die "run: no command given"
+  ensure_proxy
+  if ((sync)); then cmd_sync; fi
+
+  local argv=("$@")
+  case "$mode" in
+    gdb)
+      [[ "${argv[0]}" == python* ]] && argv[0]="$OC_PYTHON"
+      # Native backtraces at the fault, then `continue` delivers the signal
+      # so faulthandler prints the Python traceback before the process dies.
+      argv=(gdb -q -batch -nx -return-child-result
+        -ex 'set pagination off' -ex 'set confirm off'
+        -ex 'handle SIGPIPE nostop noprint pass'
+        -ex run
+        -ex 'echo \n=== native backtrace (crashing thread) ===\n' -ex 'bt 60'
+        -ex 'echo \n=== all threads ===\n' -ex 'thread apply all bt 25'
+        -ex continue
+        --args "${argv[@]}")
+      ;;
+    debugpy)
+      [[ "${argv[0]}" == python* ]] || die "--debugpy needs a python command"
+      local dbg
+      dbg="$(debugpy_path)"
+      [[ -n "$dbg" ]] || die "no VS Code debugpy found under ${OC_REMOTE_HOME}/.vscode-server"
+      EXTRA_PYTHONPATH="$dbg"
+      argv=("$OC_PYTHON" -Xfrozen_modules=off -m debugpy
+        --listen "127.0.0.1:${OC_DEBUG_PORT}" --wait-for-client "${argv[@]:1}")
+      "${OC[@]}" port-forward "pod/$OC_POD" "${OC_DEBUG_PORT}:${OC_DEBUG_PORT}" >/dev/null 2>&1 &
+      PF_PID=$!
+      # Announce only once debugpy listens on the pod: VS Code's preLaunchTask
+      # waits for this line before attaching.
+      (
+        for _ in $(seq 1800); do
+          kill -0 "$$" 2>/dev/null || exit 0
+          if pod_exec bash -c "ss -ltn 2>/dev/null | grep -q ':${OC_DEBUG_PORT} '" 2>/dev/null; then
+            log "debugpy is listening: attach with 'Pod: attach' (localhost:${OC_DEBUG_PORT})"
+            exit 0
+          fi
+          sleep 1
+        done
+      ) &
+      ;;
+    *)
+      [[ "${argv[0]}" == python || "${argv[0]}" == python3 ]] && argv[0]="$OC_PYTHON"
+      ;;
+  esac
+
+  # Debug runs are tagged so `kill --debugpy` (VS Code's postDebugTask) stops
+  # only them, never a concurrent test run.
+  RUN_ID="$([[ "$mode" == debugpy ]] && printf dbg-)$(date +%s)-$$"
+  trap cleanup EXIT INT TERM
+  local script
+  script="$(remote_run_script "$RUN_ID" "${argv[@]}")"
+  set +e
+  pod_bash "$script"
+  local rc=$?
+  set -e
+  return "$rc"
+}
+
+# script FILE [ARGS...]: run a local .py/.sh file on the pod. Files outside the
+# repo (e.g. a scratchpad) are uploaded to <mirror>/.oc-scratch/ first.
+cmd_script() {
+  local opts=()
+  while [[ "${1:-}" == --* ]]; do
+    opts+=("$1"); [[ "$1" == --env ]] && { opts+=("$2"); shift; }; shift
+  done
+  local file="${1:?script: FILE required}"; shift
+  [[ -f "$file" ]] || die "no such file: $file"
+  local abs rel
+  abs="$(readlink -f "$file")"
+  if [[ "$abs" == "$REPO_ROOT/"* ]]; then
+    rel="${abs#"$REPO_ROOT"/}"
+  else
+    ensure_proxy
+    rel=".oc-scratch/$(basename "$abs")"
+    pod_bash "mkdir -p $(printf %q "$OC_REMOTE_DIR/.oc-scratch") && cat > $(printf %q "$OC_REMOTE_DIR/$rel")" < "$abs"
+  fi
+  case "$rel" in
+    *.sh) cmd_run "${opts[@]}" -- bash "$rel" "$@" ;;
+    *) cmd_run "${opts[@]}" -- python "$rel" "$@" ;;
+  esac
+}
+
+ensure_pyspy() {
+  pod_bash "[[ -x $OC_TOOLS_DIR/bin/py-spy ]] || { uv pip install -q --target $OC_TOOLS_DIR py-spy || pip install -q --target $OC_TOOLS_DIR py-spy; } >&2"
+}
+
+# stack [PATTERN]: py-spy dump (with native frames) of matching processes.
+cmd_stack() {
+  local pat="${1:-python}"
+  ensure_proxy
+  ensure_pyspy
+  pod_bash "for p in \$(pgrep -u \$(id -u) -f $(printf %q "$pat") | grep -vx \$\$); do \
+    grep -q python /proc/\$p/comm 2>/dev/null || continue; \
+    echo \"=== pid \$p: \$(tr '\\0' ' ' < /proc/\$p/cmdline | cut -c1-200)\"; \
+    $OC_TOOLS_DIR/bin/py-spy dump --native --pid \$p || true; done"
+}
+
+cmd_ps() {
+  ensure_proxy
+  pod_bash "ps -u \$(id -u) -o pid,pgid,etime,pcpu,rss,args --sort=start_time | grep -vE 'ps -u|bash -lc|sshd|sftp' | cut -c1-220"
+}
+
+# kill [--debugpy | PGID]: kill a run's process group, every debugpy run, or
+# every recorded run if nothing is given.
+cmd_kill() {
+  ensure_proxy
+  local glob="/tmp/oc-run.*.pgid"
+  if [[ "${1:-}" == --debugpy ]]; then
+    glob="/tmp/oc-run.dbg-*.pgid"; shift
+  fi
+  if (($#)); then
+    pod_bash "$STOP_GROUPS; stop_groups $1; echo stopped group $1"
+  else
+    # The record goes only once its group is gone, so a survivor can be found.
+    pod_bash "$STOP_GROUPS; gs=(); for f in $glob; do [[ -f \$f ]] && gs+=(\$(cat \$f)); done; \
+      ((\${#gs[@]})) || { echo 'no runs to kill'; exit 0; }; stop_groups \${gs[@]}; \
+      for f in $glob; do kill -0 -- -\$(cat \$f) 2>/dev/null || { echo stopped group \$(cat \$f); rm -f \$f; }; done; true"
+  fi
+}
+
+# fetch REMOTE_PATH [LOCAL_DIR]: copy files back (relative paths are in the mirror).
+cmd_fetch() {
+  local src="${1:?fetch: REMOTE_PATH required}" dst="${2:-.}"
+  [[ "$src" == /* ]] || src="$OC_REMOTE_DIR/$src"
+  ensure_proxy
+  rsync -rlptz --blocking-io -e "$SELF __rsh" "pod:$src" "$dst"
+}
+
+cmd_status() {
+  ensure_proxy
+  log "proxy :${OC_SOCKS_PORT} up"
+  "${OC[@]}" whoami
+  "${OC[@]}" get pod "$OC_POD" -o 'jsonpath={.metadata.name} {.status.phase} started {.status.startTime}{"\n"}'
+  pod_bash "cd $(printf %q "$OC_REMOTE_DIR") 2>/dev/null || { echo 'mirror: not synced yet'; exit 0; }; \
+    echo mirror: $OC_REMOTE_DIR; ls -l torch_spyre/_C.so 2>/dev/null || echo '_C.so: not built yet'; \
+    echo \"build flags: \$(cat build/.oc-build-flags 2>/dev/null || echo none)\"; \
+    PYTHONPATH=\$PWD:\$PYTHONPATH $(printf %q "$OC_PYTHON") -c 'import torch, torch_spyre; print(\"imports:\", torch_spyre.__file__)' 2>&1 | tail -1"
+}
+
+usage() {
+  cat <<'EOF'
+usage: .oc/oc_wrapper COMMAND [ARGS]
+
+  status                   tunnel, login, pod, and which torch_spyre the mirror imports
+  sync                     rsync the working tree to the pod mirror
+  build [--rebuild]        sync, then build the mirror's _C.so if C++ changed
+  run [OPTS] [--] CMD...   sync, build C++ if it changed, then run CMD in the mirror
+      --no-sync            skip the sync
+      --no-build           skip the C++ check and build
+      --rebuild            rebuild C++ even if nothing changed
+      --env K=V            set an extra variable for this run
+      --gdb                run under gdb in batch mode; print native + python
+                           backtraces when it crashes (SIGFPE, SIGSEGV, SIGABRT)
+      --debugpy            start under debugpy and port-forward it; attach
+                           from VS Code with "Pod: attach"
+  pytest [OPTS] ARGS...    run OPTS -- python -m pytest ARGS
+  script [OPTS] FILE ARGS  run a local .py/.sh file (uploaded if outside the repo)
+  stack [PATTERN]          py-spy dump of your pod python processes (hangs)
+  ps                       list your processes on the pod
+  kill [--debugpy | PGID]  kill one run's process group, all debugpy runs,
+                           or (no argument) every recorded run
+  fetch REMOTE [LOCAL]     copy files from the pod (relative to the mirror)
+  shell                    interactive shell in the mirror (for humans)
+  exec CMD...              run CMD on the pod without syncing (absolute paths)
+
+Local env vars such as TORCH_SPYRE_*, TORCH_LOGS, SENCORES, LX_PLANNING are
+passed through (see OC_ENV_PASS in .oc/config).
+EOF
+}
+
+main() {
+  local cmd="${1:-help}"; shift || true
+  case "$cmd" in
+    __rsh)
+      # rsync remote shell: [-l user] HOST CMD...
+      [[ "${1:-}" == -l ]] && shift 2
+      shift
+      exec "${OC[@]}" exec -i "$OC_POD" -c "$OC_CONTAINER" -- "$@" ;;
+    __git)
+      # git ext:: transport for the pod's checkout: __git git-upload-pack
+      exec "${OC[@]}" exec -i "$OC_POD" -c "$OC_CONTAINER" -- \
+        git -c 'safe.directory=*' "${1#git-}" "$OC_REMOTE_REPO" ;;
+    status) cmd_status ;;
+    sync) cmd_sync ;;
+    build) cmd_run "$@" -- true ;;
+    run) cmd_run "$@" ;;
+    pytest)
+      local opts=()
+      while [[ "${1:-}" =~ ^--(no-sync|no-build|rebuild|gdb|debugpy|env)$ ]]; do
+        opts+=("$1"); [[ "$1" == --env ]] && { opts+=("$2"); shift; }; shift
+      done
+      cmd_run "${opts[@]}" -- python -m pytest "$@" ;;
+    script) cmd_script "$@" ;;
+    stack) cmd_stack "$@" ;;
+    ps) cmd_ps ;;
+    kill) cmd_kill "$@" ;;
+    fetch) cmd_fetch "$@" ;;
+    shell)
+      ensure_proxy
+      exec "${OC[@]}" exec -it "$OC_POD" -c "$OC_CONTAINER" -- bash -c \
+        "cd $(printf %q "$OC_REMOTE_DIR") && export PYTHONPATH=$(printf %q "$OC_REMOTE_DIR")\${PYTHONPATH:+:\$PYTHONPATH} && exec bash -l" ;;
+    exec) ensure_proxy; pod_exec "$@" ;;
+    help|-h|--help) usage ;;
+    *) usage; die "unknown command: $cmd" ;;
+  esac
+}
+
+main "$@"
