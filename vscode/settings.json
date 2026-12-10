@@ -1,0 +1,7 @@
+{
+  // No torch-spyre runtime on this machine: tests run on the pod through
+  // .oc/oc_wrapper (see launch.json), so don't discover or run them locally.
+  "python.testing.pytestEnabled": false,
+  "python.testing.unittestEnabled": false,
+  "python.REPL.enableREPLSmartSend": false
+}

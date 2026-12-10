@@ -9,6 +9,18 @@ when a C++ source or `setup.py` changed. It then runs the command in the mirror,
 with the mirror first on `PYTHONPATH` so it is imported ahead of the pod's
 editable install. The pod's own checkout is never modified.
 
+## What is here
+
+| Path | What it is |
+|---|---|
+| `oc_wrapper` | The wrapper |
+| `config` | Pod, namespace, tunnel and paths |
+| `INSTRUCTIONS.md` | Instructions for a coding agent working in the checkout |
+| `USE_CASES.md` | Worked examples, from a first `status` to comparing two commits |
+| `skills/spyre-pod-run/` | Claude Code skill: run tests, scripts and builds on the pod |
+| `skills/spyre-pod-debug/` | Claude Code skill: crashes, hangs, breakpoints, debugpy |
+| `vscode/` | `launch.json`, `tasks.json` and `settings.json` for debugging on the pod |
+
 ## Install
 
 Clone this repository as `.oc` at the root of a torch-spyre checkout, and keep it
@@ -28,6 +40,49 @@ also be overridden by an environment variable of the same name.
 
 Requirements: `oc` logged in to the cluster, `rsync` locally and on the pod, and
 an `ssh` host alias for the jumphost.
+
+### Agent instructions
+
+Load `INSTRUCTIONS.md` from the checkout's `CLAUDE.local.md` (not checked in), so
+it stays in step with this repository:
+
+```bash
+echo '@.oc/INSTRUCTIONS.md' >> CLAUDE.local.md
+```
+
+Or copy it there. Agents other than Claude Code can be pointed at it directly.
+
+### Skills
+
+Link the skills into your personal Claude Code skills, so they load in any
+session started from the checkout:
+
+```bash
+mkdir -p ~/.claude/skills
+ln -s "$PWD/.oc/skills/spyre-pod-run" "$PWD/.oc/skills/spyre-pod-debug" ~/.claude/skills/
+```
+
+### VS Code
+
+```bash
+mkdir -p .vscode
+cp .oc/vscode/*.json .vscode/
+echo '/.vscode/' >> .git/info/exclude
+```
+
+`launch.json` maps the checkout to the pod mirror through `pathMappings`
+(`remoteRoot`); change it there if your `OC_REMOTE_DIR` differs. The configs:
+
+- `Pod: Debug Pytest (current file)`, `Pod: Debug Pytest (current file, -k)`,
+  `Pod: Debug script (current file)`: sync, start the run under debugpy on the
+  pod, and attach.
+- `Pod: attach`: attach to a run started with `--debugpy` from a terminal.
+- `Pod: named example`: a template for a fixed test and environment; copy it
+  with its task in `tasks.json`.
+
+Debugging needs the VS Code server's Python debugger extension on the pod
+(under `OC_REMOTE_HOME/.vscode-server`), where the wrapper finds debugpy.
+`settings.json` turns off local test discovery, since tests run on the pod.
 
 ## Commands
 
@@ -79,7 +134,9 @@ an `ssh` host alias for the jumphost.
   `printf 'b torch_spyre/_inductor/foo.py:120\nc\np x\nbt\nc\n' | .oc/oc_wrapper run -- python -m pdb -m pytest tests/... -k case`
 - **VS Code:** `.oc/oc_wrapper pytest --debugpy tests/... -k case` starts the run
   under debugpy on the pod and forwards `localhost:$OC_DEBUG_PORT`; attach with
-  a `debugpy` attach configuration on that port.
+  `Pod: attach` from `vscode/launch.json`.
+
+More recipes are in `USE_CASES.md` and the two skills.
 
 ## The pod checkout as a git remote
 

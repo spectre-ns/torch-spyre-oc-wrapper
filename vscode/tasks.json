@@ -1,0 +1,101 @@
+{
+  // Tasks behind the "Pod:" debug configs in launch.json. Each one syncs this
+  // local checkout to the pod mirror (/home/dahubley/torch-spyre-oc), starts
+  // the run under debugpy there and port-forwards it to localhost:5678. The
+  // task counts as ready once debugpy listens, and the launch config attaches.
+  //
+  // To add a named debug run (like the pod's "Run scractpad use"), copy the
+  // "pod: pytest named example" task and its launch config, change the label,
+  // args and env, and point the launch config's preLaunchTask at the new label.
+  "version": "2.0.0",
+  "inputs": [
+    {
+      "id": "pytestK",
+      "type": "promptString",
+      "description": "pytest -k expression",
+      "default": ""
+    }
+  ],
+  "tasks": [
+    {
+      "label": "pod: pytest current file",
+      "type": "shell",
+      "command": "${workspaceFolder}/.oc/oc_wrapper",
+      "args": ["pytest", "--debugpy", "${relativeFile}", "-vvv"],
+      "isBackground": true,
+      "problemMatcher": {
+        "owner": "oc",
+        "pattern": { "regexp": "^__never__$" },
+        "background": {
+          "activesBegin": true,
+          "beginsPattern": "^oc_wrapper: sync",
+          "endsPattern": "^oc_wrapper: (debugpy is listening|error)"
+        }
+      }
+    },
+    {
+      "label": "pod: pytest current file -k",
+      "type": "shell",
+      "command": "${workspaceFolder}/.oc/oc_wrapper",
+      "args": ["pytest", "--debugpy", "${relativeFile}", "-vvv", "-k", "${input:pytestK}"],
+      "isBackground": true,
+      "problemMatcher": {
+        "owner": "oc",
+        "pattern": { "regexp": "^__never__$" },
+        "background": {
+          "activesBegin": true,
+          "beginsPattern": "^oc_wrapper: sync",
+          "endsPattern": "^oc_wrapper: (debugpy is listening|error)"
+        }
+      }
+    },
+    {
+      "label": "pod: script current file",
+      "type": "shell",
+      "command": "${workspaceFolder}/.oc/oc_wrapper",
+      "args": ["script", "--debugpy", "${file}"],
+      "isBackground": true,
+      "problemMatcher": {
+        "owner": "oc",
+        "pattern": { "regexp": "^__never__$" },
+        "background": {
+          "activesBegin": true,
+          "beginsPattern": "^oc_wrapper: sync",
+          "endsPattern": "^oc_wrapper: (debugpy is listening|error)"
+        }
+      }
+    },
+    {
+      // Template for a named run: fixed args, extra env. Env vars set here
+      // reach the pod when they match OC_ENV_PASS in .oc/config (TORCH_SPYRE_*,
+      // TORCHINDUCTOR_*, TORCH_LOGS, SENCORES, LX_PLANNING, LAYOUT_SOLVER, ...).
+      "label": "pod: pytest named example",
+      "type": "shell",
+      "command": "${workspaceFolder}/.oc/oc_wrapper",
+      "args": ["pytest", "--debugpy", "tests/", "-vvv", "-k", "${input:pytestK}"],
+      "options": {
+        "env": { "TORCHINDUCTOR_FORCE_DISABLE_CACHES": "1" }
+      },
+      "isBackground": true,
+      "problemMatcher": {
+        "owner": "oc",
+        "pattern": { "regexp": "^__never__$" },
+        "background": {
+          "activesBegin": true,
+          "beginsPattern": "^oc_wrapper: sync",
+          "endsPattern": "^oc_wrapper: (debugpy is listening|error)"
+        }
+      }
+    },
+    {
+      // Run by hand (Terminal > Run Task) to end debug runs on the pod: SIGINT
+      // first, so pytest stops cleanly. Other runs are left alone.
+      "label": "pod: stop debug run",
+      "type": "shell",
+      "command": "${workspaceFolder}/.oc/oc_wrapper",
+      "args": ["kill", "--debugpy"],
+      "presentation": { "reveal": "silent" },
+      "problemMatcher": []
+    }
+  ]
+}

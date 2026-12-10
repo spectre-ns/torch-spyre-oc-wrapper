@@ -1,0 +1,72 @@
+{
+  // Debug local code on the Spyre pod. The preLaunchTask (tasks.json) syncs
+  // this checkout to the pod mirror and starts the run under debugpy; these
+  // configs attach through `oc port-forward` on localhost:5678. pathMappings
+  // map the mirror back to this folder, so breakpoints set here are hit there.
+  //
+  // Disconnect detaches and lets the run finish on its own. To end it early,
+  // hold Alt and click Disconnect, which becomes Stop: debugpy then ends the
+  // process cleanly. Or press Ctrl-C in the task's terminal, or run the task
+  // "pod: stop debug run". (Don't add a postDebugTask that kills the run: it
+  // lands while Python shuts down, and the Spyre runtime answers SIGTERM with
+  // a "Signal Received" backtrace and exit code 255.)
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Pod: Debug Pytest (current file)",
+      "type": "debugpy",
+      "request": "attach",
+      "connect": { "host": "127.0.0.1", "port": 5678 },
+      "preLaunchTask": "pod: pytest current file",
+      "pathMappings": [
+        { "localRoot": "${workspaceFolder}", "remoteRoot": "/home/dahubley/torch-spyre-oc" }
+      ],
+      "justMyCode": false
+    },
+    {
+      "name": "Pod: Debug Pytest (current file, -k)",
+      "type": "debugpy",
+      "request": "attach",
+      "connect": { "host": "127.0.0.1", "port": 5678 },
+      "preLaunchTask": "pod: pytest current file -k",
+      "pathMappings": [
+        { "localRoot": "${workspaceFolder}", "remoteRoot": "/home/dahubley/torch-spyre-oc" }
+      ],
+      "justMyCode": false
+    },
+    {
+      "name": "Pod: Debug script (current file)",
+      "type": "debugpy",
+      "request": "attach",
+      "connect": { "host": "127.0.0.1", "port": 5678 },
+      "preLaunchTask": "pod: script current file",
+      "pathMappings": [
+        { "localRoot": "${workspaceFolder}", "remoteRoot": "/home/dahubley/torch-spyre-oc" }
+      ],
+      "justMyCode": false
+    },
+    {
+      // Template: copy with its task in tasks.json for a fixed test + env.
+      "name": "Pod: named example",
+      "type": "debugpy",
+      "request": "attach",
+      "connect": { "host": "127.0.0.1", "port": 5678 },
+      "preLaunchTask": "pod: pytest named example",
+      "pathMappings": [
+        { "localRoot": "${workspaceFolder}", "remoteRoot": "/home/dahubley/torch-spyre-oc" }
+      ],
+      "justMyCode": false
+    },
+    {
+      // For a run started from a terminal: .oc/oc_wrapper pytest --debugpy ...
+      "name": "Pod: attach",
+      "type": "debugpy",
+      "request": "attach",
+      "connect": { "host": "127.0.0.1", "port": 5678 },
+      "pathMappings": [
+        { "localRoot": "${workspaceFolder}", "remoteRoot": "/home/dahubley/torch-spyre-oc" }
+      ],
+      "justMyCode": false
+    }
+  ]
+}
